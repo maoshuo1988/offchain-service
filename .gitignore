@@ -1,0 +1,7 @@
+.env
+data/
+.env
+config.yaml
+*.db
+*.db-shm
+*.db-wal

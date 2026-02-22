@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="zh-CN">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CTFMarket Offchain Login</title>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, Arial;
+      padding: 24px;
+      max-width: 760px;
+      margin: 0 auto;
+    }
+
+    .card {
+      border: 1px solid #ddd;
+      border-radius: 10px;
+      padding: 16px;
+      margin: 12px 0;
+    }
+
+    button {
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid #999;
+      background: #fff;
+      cursor: pointer;
+    }
+
+    pre {
+      white-space: pre-wrap;
+      word-break: break-word;
+      background: #f6f6f6;
+      padding: 12px;
+      border-radius: 10px;
+    }
+
+    .muted {
+      color: #666;
+    }
+  </style>
+</head>
+
+<body>
+  <h1>链下服务登录验证（MetaMask）</h1>
+  <p class="muted">流程：连接钱包 -> 获取 nonce -> personal_sign -> 后端验签并写入 cookie session</p>
+
+  <div class="card">
+    <button id="btn-connect">1) 连接 MetaMask</button>
+  <button id="btn-switch-sepolia" title="调用 wallet_switchEthereumChain 切换到 Sepolia">切到 Sepolia</button>
+    <div>Address: <span id="addr">-</span></div>
+    <div class="muted">Network: <span id="net">-</span></div>
+  </div>
+
+  <div class="card">
+    <button id="btn-login">2) 登录（签名认证）</button>
+    <div id="login-status" class="muted"></div>
+  </div>
+
+  <div class="card">
+    <button id="btn-me">3) 查询 /me</button>
+    <button id="btn-logout">Logout</button>
+    <pre id="out"></pre>
+  </div>
+  <div class="card">
+    <button id="btn-balance">4) 查询 MockERC20 余额</button>
+    <div class="muted">当前 MockERC20 余额: <span id="bal">-</span></div>
+    <div class="muted" id="bal-err"></div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/ethers@5.7.2/dist/ethers.umd.min.js"></script>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    let currentAddress = "";
+
+    const SEPOLIA_CHAIN_ID = 11155111;
+
+    function setButtonsDisabled(disabled) {
+      const ids = [
+        "btn-connect",
+        "btn-login",
+        "btn-me",
+        "btn-logout",
+        "btn-balance",
+        "btn-switch-sepolia",
+      ];
+      for (const id of ids) {
+        const el = $(id);
+        if (el && typeof el.disabled !== 'undefined') {
+          el.disabled = !!disabled;
+        }
+      }
+    }
+
+    function hasMetaMask() {
+      return typeof window.ethereum !== 'undefined';
+    }
+
+    async function getProvider() {
+      if (!hasMetaMask()) {
+        throw new Error('未检测到 MetaMask');
+      }
+      if (!window.ethers) {
+        throw new Error('未加载 ethers.js');
+      }
+      return new ethers.providers.Web3Provider(window.ethereum);
+    }
+
+    async function ensureSepolia() {
+      const provider = await getProvider();
+      const net = await provider.getNetwork();
+
+      // update UI
+      if ($("net")) {
+        $("net").innerText = `${net.name} (chainId=${net.chainId})`;
+      }
+
+      if (net.chainId !== SEPOLIA_CHAIN_ID) {
+        throw new Error(`当前网络不是 Sepolia，请切换到 Sepolia (chainId=${SEPOLIA_CHAIN_ID})`);
+      }
+      return provider;
+    }
+
+    async function connect() {
+      if (!hasMetaMask()) {
+        alert('未检测到 MetaMask: 请安装浏览器插件');
+        return;
+      }
+      const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' });
+      currentAddress = (accounts && accounts[0]) ? accounts[0] : "";
+      $("addr").innerText = currentAddress || "-";
+
+      // Try to show current network; don't block connect here.
+      try {
+        await ensureSepolia();
+      } catch (e) {
+        if ($("net")) {
+          $("net").innerText = (e && e.message) ? e.message : String(e);
+        }
+      }
+    }
+
+    async function switchToSepolia() {
+      if (!hasMetaMask()) {
+        alert('未检测到 MetaMask: 请安装浏览器插件');
+        return;
+      }
+
+      // Sepolia: chainId=11155111 => 0xaa36a7
+      const chainIdHex = '0xaa36a7';
+
+      try {
+        await window.ethereum.request({
+          method: 'wallet_switchEthereumChain',
+          params: [{ chainId: chainIdHex }]
+        });
+
+        // refresh UI
+        try { await ensureSepolia(); } catch (_) { /* ignore */ }
+      } catch (e) {
+        // 4902: Unrecognized chain, try wallet_addEthereumChain
+        const code = e && (e.code ?? e.error?.code);
+        if (code === 4902) {
+          await window.ethereum.request({
+            method: 'wallet_addEthereumChain',
+            params: [{
+              chainId: chainIdHex,
+              chainName: 'Sepolia',
+              nativeCurrency: { name: 'SepoliaETH', symbol: 'ETH', decimals: 18 },
+              rpcUrls: ['https://rpc.sepolia.org'],
+              blockExplorerUrls: ['https://sepolia.etherscan.io']
+            }]
+          });
+          // after add, switch should be on sepolia already; still refresh
+          try { await ensureSepolia(); } catch (_) { /* ignore */ }
+          return;
+        }
+
+        const msg = (e && (e.message || e.reason)) ? (e.message || e.reason) : String(e);
+        alert('切链失败: ' + msg);
+      }
+    }
+
+    async function login() {
+      if (!currentAddress) {
+        await connect();
+        if (!currentAddress) return;
+      }
+      $("login-status").innerText = '获取 nonce...';
+      const nonceResp = await fetch(`/api/auth/nonce?address=${encodeURIComponent(currentAddress)}`);
+      const nonceJson = await nonceResp.json();
+      if (!nonceResp.ok) {
+        $("login-status").innerText = 'nonce 获取失败: ' + JSON.stringify(nonceJson);
+        return;
+      }
+      const message = nonceJson.message;
+
+      $("login-status").innerText = '请求签名...';
+      // MetaMask personal_sign: params [message, address]
+      const signature = await window.ethereum.request({
+        method: 'personal_sign',
+        params: [message, currentAddress]
+      });
+
+      $("login-status").innerText = '提交登录...';
+      const loginResp = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ address: currentAddress, signature })
+      });
+      const loginJson = await loginResp.json().catch(() => ({}));
+      if (!loginResp.ok) {
+        $("login-status").innerText = '登录失败: ' + JSON.stringify(loginJson);
+        return;
+      }
+      $("login-status").innerText = '登录成功: ' + JSON.stringify(loginJson);
+      // 自动请求余额
+      await fetchBalance();
+    }
+
+    async function me() {
+      const resp = await fetch('/api/auth/me');
+      const data = await resp.json().catch(() => ({}));
+      $("out").innerText = JSON.stringify({ status: resp.status, data }, null, 2);
+    }
+
+    async function logout() {
+      await fetch('/api/auth/logout', { method: 'POST' });
+      $("out").innerText = 'logged out';
+      $("bal").innerText = '-';
+      $("bal-err").innerText = '';
+    }
+
+    async function fetchBalance() {
+      $("bal-err").innerText = '';
+
+      // Force Sepolia for all contract-related reads in this page.
+      try {
+        await ensureSepolia();
+      } catch (e) {
+        $("bal").innerText = '-';
+        $("bal-err").innerText = (e && e.message) ? e.message : String(e);
+        return;
+      }
+
+      const resp = await fetch('/api/wallet/mockerc20/balance');
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        $("bal").innerText = '-';
+        $("bal-err").innerText = '余额获取失败: ' + JSON.stringify(data);
+        return;
+      }
+      $("bal").innerText = data.balance;
+    }
+
+    async function fetchMarkets() {
+      $("markets-err").innerText = '';
+      $("markets-out").innerText = '';
+      $("markets-count").innerText = '-';
+
+      try {
+        await ensureSepolia();
+      } catch (e) {
+        $("markets-err").innerText = (e && e.message) ? e.message : String(e);
+        return;
+      }
+
+      const resp = await fetch('/api/unifiedmarket/markets');
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        $("markets-err").innerText = 'markets 拉取失败: ' + JSON.stringify(data);
+        return;
+      }
+
+      const items = (data && data.markets) ? data.markets : [];
+      $("markets-count").innerText = String(items.length);
+
+      // Render a readable list
+      const rows = items.map((m, i) => {
+        return {
+          i,
+          marketId: m.marketId,
+          questionId: m.questionId,
+          conditionId: m.conditionId,
+          maker: m.maker,
+          blockNumber: m.blockNumber,
+          txHash: m.txHash,
+        };
+      });
+      $("markets-out").innerText = JSON.stringify({ unifiedMarket: data.unifiedMarket, count: data.count, markets: rows }, null, 2);
+    }
+
+    $("btn-connect").onclick = connect;
+  $("btn-switch-sepolia").onclick = switchToSepolia;
+    $("btn-login").onclick = login;
+    $("btn-me").onclick = me;
+    $("btn-balance").onclick = fetchBalance;
+    $("btn-logout").onclick = logout;
+
+
+    // auto-refresh UI if user changes account/network in MetaMask
+    if (hasMetaMask()) {
+      window.ethereum.on('chainChanged', async (_) => {
+        try {
+          await ensureSepolia();
+        } catch (e) {
+          if ($("net")) {
+            $("net").innerText = (e && e.message) ? e.message : String(e);
+          }
+        }
+      });
+      window.ethereum.on('accountsChanged', async (accounts) => {
+        currentAddress = (accounts && accounts[0]) ? accounts[0] : "";
+        $("addr").innerText = currentAddress || "-";
+        try {
+          await ensureSepolia();
+        } catch (e) {
+          if ($("net")) {
+            $("net").innerText = (e && e.message) ? e.message : String(e);
+          }
+        }
+      });
+    }
+  </script>
+</body>
+
+</html>

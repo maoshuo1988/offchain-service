@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="zh-CN">
+
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>CTFMarket Admin - Markets</title>
+    <style>
+        body {
+            font-family: system-ui, -apple-system, Segoe UI, Roboto, Ubuntu, Cantarell, Noto Sans, Arial;
+            padding: 24px;
+            max-width: 900px;
+            margin: 0 auto;
+        }
+
+        .card {
+            border: 1px solid #ddd;
+            border-radius: 10px;
+            padding: 16px;
+            margin: 12px 0;
+        }
+
+        button {
+            padding: 10px 12px;
+            border-radius: 8px;
+            border: 1px solid #999;
+            background: #fff;
+            cursor: pointer;
+        }
+
+        input {
+            padding: 10px;
+            border-radius: 8px;
+            border: 1px solid #bbb;
+        }
+
+        pre {
+            white-space: pre-wrap;
+            word-break: break-word;
+            background: #f6f6f6;
+            padding: 12px;
+            border-radius: 10px;
+        }
+
+        .muted {
+            color: #666;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>Markets 管理（系统维护人员）</h1>
+    <p class="muted">此页面由后端服务器使用热钱包代发 createMarket，并把 MarketCreated 结果保存到数据库。</p>
+
+    <div class="card">
+        <div class="muted">UnifiedMarket(env): <code id="um">{{ .UnifiedMarketAddress }}</code></div>
+        <div style="margin-top:8px; display:flex; gap:10px; flex-wrap:wrap;">
+            <button id="btn-me">检查登录态</button>
+            <button id="btn-logout">Logout</button>
+            <a class="muted" href="/">回到 index</a>
+        </div>
+        <pre id="out"></pre>
+    </div>
+
+    <div class="card">
+        <h3 style="margin:0 0 10px 0;">创建 Market（后端代发）</h3>
+        <div style="display:grid; grid-template-columns: 160px 1fr; gap:10px; align-items:center;">
+            <label for="q">questionText:</label>
+            <input id="q" placeholder="例如：xxx 是否会发生" />
+
+            <label for="liq">initialLiquidity:</label>
+            <input id="liq" placeholder="100" inputmode="numeric" />
+        </div>
+
+        <div style="margin-top:12px; display:flex; gap:10px; flex-wrap:wrap;">
+            <button id="btn-create">创建（POST /api/admin/markets）</button>
+        </div>
+
+        <div class="muted" id="err" style="margin-top:8px;"></div>
+        <div class="muted" id="approve-hint" style="margin-top:8px;"></div>
+        <pre id="approve-cmd"></pre>
+        <pre id="create-out"></pre>
+    </div>
+
+    <div class="card">
+        <h3 style="margin:0 0 10px 0;">数据库中的 Markets</h3>
+        <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+            <button id="btn-list">刷新列表</button>
+            <span class="muted">数量: <span id="cnt">-</span></span>
+        </div>
+        <div class="muted" id="list-err" style="margin-top:8px;"></div>
+        <pre id="list-out"></pre>
+    </div>
+
+    <script>
+        const $ = (id) => document.getElementById(id);
+
+        function setErr(msg) {
+            $("err").innerText = msg || "";
+        }
+
+        function clearApproveHint() {
+            $("approve-hint").innerText = '';
+            $("approve-cmd").innerText = '';
+        }
+
+        function renderApproveCommand(payload) {
+            if (!payload || payload.error !== 'insufficient allowance') return;
+            const collateral = payload.collateral;
+            const owner = payload.owner;
+            const spender = payload.spender;
+            const have = payload.have;
+            const need = payload.need;
+
+                $("approve-hint").innerText = `检测到 operator 授权不足：have=${have}, need=${need}。请点击下方按钮用浏览器钱包发起 approve。`;
+
+                $("approve-cmd").innerHTML = [
+                    '<div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-top:8px;">',
+                    '  <button id="btn-approve-now">发起 approve（MetaMask）</button>',
+                    '  <span class="muted">只允许 operator 地址发起</span>',
+                    '</div>',
+                    '<div class="muted" style="margin-top:6px;">',
+                    `collateral: <code>${collateral}</code><br/>`,
+                    `spender(UnifiedMarket): <code>${spender}</code><br/>`,
+                    `operator(owner): <code>${owner}</code>`,
+                    '</div>'
+                ].join('');
+
+                const btn = document.getElementById('btn-approve-now');
+                if (!btn) return;
+
+                btn.onclick = async () => {
+                    try {
+                        if (!window.ethereum) {
+                            throw new Error('未检测到 MetaMask(window.ethereum)');
+                        }
+
+                        const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' });
+                        const current = (accounts && accounts[0]) ? String(accounts[0]) : '';
+                        if (!current) {
+                            throw new Error('未获取到钱包地址');
+                        }
+
+                        if (current.toLowerCase() !== String(owner).toLowerCase()) {
+                            throw new Error(`当前连接钱包(${current}) != operator(${owner})，请在 MetaMask 切换到 operator 账户后再授权`);
+                        }
+
+                        const max = '0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff';
+                        const selector = '0x095ea7b3';
+                        const spender32 = String(spender).toLowerCase().replace(/^0x/, '').padStart(64, '0');
+                        const amount32 = String(max).toLowerCase().replace(/^0x/, '').padStart(64, '0');
+                        const data = selector + spender32 + amount32;
+
+                        $("approve-hint").innerText = '正在发送 approve 交易...';
+                        const txHash = await window.ethereum.request({
+                            method: 'eth_sendTransaction',
+                            params: [{ from: current, to: collateral, data }]
+                        });
+
+                        $("approve-hint").innerText = `approve 已发送：${txHash}。等待确认后，请重新点击“创建”。`;
+                    } catch (e) {
+                        const msg = (e && (e.message || e.reason)) ? (e.message || e.reason) : String(e);
+                        $("approve-hint").innerText = 'approve 失败: ' + msg;
+                    }
+                };
+        }
+
+        async function me() {
+            const resp = await fetch('/api/auth/me');
+            const data = await resp.json().catch(() => ({}));
+            $("out").innerText = JSON.stringify({ status: resp.status, data }, null, 2);
+        }
+
+        async function logout() {
+            await fetch('/api/auth/logout', { method: 'POST' });
+            $("out").innerText = 'logged out';
+        }
+
+        async function createMarket() {
+            setErr('');
+            clearApproveHint();
+            $("create-out").innerText = '';
+            const q = $("q").value;
+            const liq = $("liq").value.trim();
+            if (!q || q.trim().length === 0) {
+                setErr('questionText 不能为空');
+                return;
+            }
+            if (!liq) {
+                setErr('initialLiquidity 不能为空');
+                return;
+            }
+
+            const resp = await fetch('/api/admin/markets', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ questionText: q, initialLiquidity: liq })
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) {
+                if (resp.status === 400 && data && data.error === 'insufficient allowance') {
+                    setErr('创建失败: operator 授权不足');
+                    renderApproveCommand(data);
+                } else {
+                    setErr('创建失败: ' + JSON.stringify(data));
+                }
+                $("create-out").innerText = JSON.stringify({ status: resp.status, data }, null, 2);
+                return;
+            }
+            $("create-out").innerText = JSON.stringify({ status: resp.status, data }, null, 2);
+
+            await listMarkets();
+        }
+
+        async function listMarkets() {
+            $("list-err").innerText = '';
+            $("list-out").innerText = '';
+            $("cnt").innerText = '-';
+            const resp = await fetch('/api/admin/markets?limit=50');
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) {
+                $("list-err").innerText = '拉取失败: ' + JSON.stringify(data);
+                return;
+            }
+            const items = (data && data.markets) ? data.markets : [];
+            $("cnt").innerText = String(items.length);
+            $("list-out").innerText = JSON.stringify(data, null, 2);
+        }
+
+        $("btn-me").onclick = me;
+        $("btn-logout").onclick = logout;
+        $("btn-create").onclick = createMarket;
+        $("btn-list").onclick = listMarkets;
+    </script>
+</body>
+
+</html>
